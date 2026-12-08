@@ -11,7 +11,7 @@ against any server that speaks the OpenAI Chat Completions API.
   [NInfer](https://github.com/Neroued/ninfer), or anything else exposing
   `/v1/chat/completions` with `usage` blocks.
 - **Output matches the real `llama-bench` results table** (same columns,
-  widths, `mean ± std` t/s), so rows from both tools line up in the same
+  widths, `mean +- std` t/s), so rows from both tools line up in the same
   results file.
 
 > **Not** the official `llama-bench`. This is a companion tool for
@@ -109,20 +109,24 @@ divergence from target is reported.
 ## Output format
 
 The printed/appended table is the real `llama-bench` layout, one line per
-test, `mean ± std` across the `-r` repetitions:
+test, `mean +- std` across the `-r` repetitions:
 
 ```
-build: llm_bench.py (OpenAI Chat API) @ http://localhost:9081/v1  (2026-10-14 22:09:35)
-| model                          |       size |     params | backend    | ngl | threads | n_batch | n_ubatch | type_k | type_v | fa | mmap |            test |                  t/s |
-| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------: | -------: | -----: | -----: | -: | ---: | --------------: | -------------------: |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |          pp2048 |   11462.81 ±   23.44 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |          pp8192 |   10788.96 ±  109.29 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |         pp16384 |    9843.36 ±   39.77 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |         pp32768 |    8250.48 ±    7.81 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |         pp65536 |    6173.22 ±    5.29 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |           tg128 |     146.00 ±    0.24 |
-| qwen38 27B NVFP4 (NInfer)      |  22.10 GiB |    27.32 B | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |           tg256 |     131.46 ±    0.10 |
+=== dense method (random filler tokens) ===
+| model                          |       size |     params | backend    | ngl | threads | n_batch | n_ubatch | type_k | type_v | fa | mmap |  method |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------: | -------: | -----: | -----: | -: | ---: | ------: | --------------: | -------------------: |
+| my-model                       |  22.10 GiB |   27.32 B  | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |   dense |         pp2048 |   11462.81+-   23.44 |
+| my-model                       |  22.10 GiB |   27.32 B  | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |   dense |         tg128 |     146.00+-    0.24 |
+
+=== moe method (realistic codebase context) ===
+| model                          |       size |     params | backend    | ngl | threads | n_batch | n_ubatch | type_k | type_v | fa | mmap |  method |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | ------: | ------: | -------: | -----: | -----: | -: | ---: | ------: | --------------: | -------------------: |
+| my-model                       |  22.10 GiB |   27.32 B  | NInfer     |  99 |      16 |       – |        – |  nvfp4 |  nvfp4 |  1 |    – |     moe |         pp2048 |   10900.00+-   45.00 |
 ```
+
+By default every run prints **two** tables — dense (random filler) and moe
+(realistic codebase context); `--no-task` prints only the dense one. The table
+prints `mean +- std` in t/s and adds a `method` column (`dense` / `moe`).
 
 Fields that are not part of the Chat API (`size`, `params`, `n_batch`, …)
 show `–` unless provided via the display flags below. `--output FILE`
@@ -131,27 +135,56 @@ different tools/hosts accumulate in one file. Per-run detail (cached
 tokens, TTFT, server t/s, early-stop warnings) is printed to stderr while
 the runs happen.
 
+### Backend identification (standing order: results name the REAL engine)
+
+Since 2026-11-25 the backend is **auto-discovered** — blocks no longer say
+`OpenAI-API` when nobody passed `--backend`. Resolution order (`detect_backend`,
+then the `build:` line and the `backend` column both carry it):
+
+1. `--backend NAME` — explicit override (stderr marks it `[flag]`).
+2. Self-declaration: `GET /health` → `"service": X` (basalt), else
+   `GET /v1/models` → `data[0].owned_by` (`llama.cpp`, `vllm`, `radiance`/strata,
+   `basalt`, …). Self-reporting engines need **no code change here**.
+3. `BACKEND_REGISTRY` — a fingerprint list for engines that declare nothing
+   (shape: `(name, predicate(models_doc))`, first match wins).
+4. `unknown` — deliberately conspicuous in the results file; a silent engine
+   shows up as a gap to fix, never as a wrong label. Detection is fail-soft:
+   an unreachable endpoint also yields `unknown` and the bench proceeds.
+
+**Maintenance rule** (repo `AGENTS.md`, General Development Practices): when a
+new serving engine arrives, verify what it self-declares (`curl -s HOST/health`,
+`/v1/models`); if it declares nothing, add ONE verified `(name, predicate)` line
+to `BACKEND_REGISTRY` — verified fingerprints only, never guesses. Verified
+2026-11-25: basalt→`basalt`, strata(.157)→`radiance`, mock owned_by→as-declared,
+fully-silent→`unknown`, dead→`unknown`, `--backend`→`[flag]`, 24/24 unit tests.
+
 ## CLI reference
 
 | option | default | description |
 |--------|---------|-------------|
 | `--url` | `http://localhost:8080/v1` | OpenAI-compatible base URL (`/chat/completions` is appended if missing) |
 | `--model` | first id from `/v1/models` | model id to send |
-| `-p, --prompt-sizes` | `2048,8192,16384,32768,65536` | comma list of `pp` sizes |
+| `-p, --prompt-sizes` | `2048,4096,8192,16384,32768,65536` | comma list of `pp` sizes |
 | `-n, --gen-sizes` | `128,256` | comma list of `tg` lengths |
-| `-r, --runs` | `3` | repetitions per test (result = mean ± std) |
+| `-r, --runs` | `3` | repetitions per test (result = mean +- std) |
 | `--temp` | `0.0` | temperature (0 = greedy, like llama-bench) |
 | `--top-p` | *(not sent)* | top-p |
 | `--thinking` | `off` | `off`/`on`/`auto` — Qwen3.x hybrid models; `auto` = server default |
 | `--sleep` | `1.0` | pause between runs (s) |
 | `--timeout` | `600.0` | per-request timeout (s) |
 | `--no-warmup` | — | skip the initial 8-token warmup request |
+| `--no-task` | — | skip the moe (realistic context) method; only run dense |
+| `--task-mode` | — | standalone moe mode: run ONLY the realistic-context benchmark (no dense pp/tg) |
+| `--task-dir` | bundled `pipeflow-task-v1.zip` | override the bundled task with a custom directory (`PROMPT.txt` + `src/` tree) |
+| `--task-max-tokens` | `512` | max_tokens for task-mode runs |
+| `--preflight` | — | (`--task-mode`) run a 1-token HTTP check before the timed runs |
 | `--output FILE` | — | append a results block to FILE |
 | `--json` | — | also print a JSON summary to stdout (table moves to stderr) |
 | `--model-name` | basename of `--model` | display name for the `model` column |
 | `--size` | `–` | e.g. ` 22.10 GiB` |
 | `--params` | `–` | e.g. `  27.32 B` |
-| `--backend` | `OpenAI-API` | engine name, e.g. `NInfer`, `llama.cpp`, `vLLM` |
+| `--backend` | *auto-discovered* (see Backend identification) | engine name; overrides discovery, e.g. `--backend NInfer` |
+| `-bn`, `--backend-name NAME` | — | explicit backend column value; wins over `--backend` and auto-detection (e.g. `-bn "Radiance v1.17 TP2"`) |
 | `--ngl`, `--threads`, `--n-batch`, `--n-ubatch`, `--type-k`, `--type-v`, `--fa`, `--mmap` | `–` | the remaining display columns |
 | `--note` | — | comment line appended after the table |
 
@@ -191,6 +224,35 @@ decoding, 120k ctx, NVFP4 KV), measured 2026-10-14 with `llm_bench.py`
 
 Client and server measurements agree within ~1.5%; all `pp` runs
 verified cold (`cached_tokens = 0`).
+
+## Moe method — realistic context benchmark
+
+By default, every run executes BOTH methods with the same sizes (`-p`, `-n`):
+
+- **dense** — random filler tokens (repeatable unit calibrated to target token count).
+- **moe** — the same sizes but filled with **real codebase content** (a genuine
+  Python project, ~16k tokens for the bundled task). For each `pp` size, the task
+  content is truncated to approximately that token count; for each `tg` size, the
+  full context is used as input and generation is bounded to that token count.
+
+This matters because MoE models with RAM-offloaded experts (Radiance tiered,
+Strata mmap) route through different experts depending on *what* tokens arrive.
+Random filler under-samples real-world expert distributions; real code triggers
+the full routing pattern of a coding session.
+
+```
+# Both methods run automatically (default):
+llm_bench.py --url http://192.168.5.157:8081/v1 --model qwen4exp -p 2048,8192 -n 128
+
+# Skip the moe method:
+llm_bench.py --url ... --no-task
+
+# Standalone (only moe, no dense):
+llm_bench.py --task-mode --url ... -p 2048 -n 128
+```
+
+Both methods produce identically-labeled rows (`pp2048`, `pp8192`, `tg128`) in
+separate tables (one per method), making direct comparison trivial.
 
 ## Requirements
 

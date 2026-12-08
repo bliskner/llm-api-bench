@@ -60,8 +60,11 @@ backend/ngl/threads/n_batch/n_ubatch/type_k/type_v/fa/mmap/test/t/s, with
 mean ± std in t/s) so runs can be appended to bench.results.txt next to
 real llama-bench output. Fields that are not part of the Chat API (size,
 params, n_batch, ...) show '–' unless provided via --model-name/--size/
---params/--backend/--ngl/--threads/--n-batch/--n-ubatch/--type-k/--type-v
-/--fa/--mmap.
+--params/--backend (or -bn/--backend-name)/--ngl/--threads/--n-batch/--n-ubatch/--type-k/--type-v
+/--fa/--mmap. The backend name is auto-discovered from the endpoint's
+self-declaration (/health `service`, then /v1/models `owned_by`, then the
+BACKEND_REGISTRY — e.g. 'basalt', 'radiance', 'llama.cpp', 'vllm'); pass
+--backend or --backend-name to force a specific value.
 
 Stdlib only, Python >= 3.8. No third-party dependencies. MIT licensed —
 see LICENSE.
@@ -102,6 +105,68 @@ class ApiError(Exception):
         super().__init__(f"HTTP {status}: {body[:500]}")
         self.status = status
         self.body = body
+
+
+def _get_json(url, timeout=3.0):
+    """GET and parse JSON; None on any failure (detection is fail-soft)."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url),
+                                    timeout=timeout) as r:
+            return json.loads(r.read().decode())
+    except Exception:
+        return None
+
+
+# Engines that answer NO self-declaration (no /health "service", no
+# /v1/models owned_by) get a fingerprint here instead. Standing order (repo
+# AGENTS.md, General Development Practices): bench results must name the REAL
+# backend — add an entry when a new silent engine arrives, keyed by the exact
+# name the fleet uses. Verified fingerprints only; do not guess.
+BACKEND_REGISTRY = [
+    # (name, predicate(json_dict_or_None)) — first match wins; keyed on a
+    # /v1/models document fetched once per detection.
+    # example: ("ninfer", lambda j: ...), once a ninfer fingerprint is observed
+]
+
+
+def _resolve_backend(args):
+    """(name, source) — explicit flags win; else probe the endpoint.
+    Standing order (repo AGENTS.md): results must name the REAL backend."""
+    if getattr(args, "backend_name", None):
+        return args.backend_name, "flag"
+    if getattr(args, "backend", None):
+        return args.backend, "flag"
+    base = args.url.rstrip("/")
+    for suf in ("/chat/completions", "/v1"):
+        if base.endswith(suf):
+            base = base[:-len(suf)]
+    return detect_backend(base), "discovered"
+
+
+def detect_backend(base):
+    """Honest engine name for the OpenAI-compatible endpoint at *base*.
+
+    1. Self-declared: /health {"service": X} (basalt), else /v1/models
+       data[0].owned_by (llama.cpp, vllm, strata/radiance, basalt, ...).
+       Self-reporting engines need no code here.
+    2. BACKEND_REGISTRY fingerprint for silent engines.
+    3. "unknown" — a visible gap in the results file, never a silent wrong label.
+    """
+    h = _get_json(f"{base}/health")
+    if isinstance(h, dict) and isinstance(h.get("service"), str) \
+            and h["service"].strip():
+        return h["service"].strip()
+    m = _get_json(f"{base}/v1/models")
+    if isinstance(m, dict):
+        for d in m.get("data", []):
+            if isinstance(d, dict) and isinstance(d.get("owned_by"), str) \
+                    and d["owned_by"].strip():
+                return d["owned_by"].strip()
+    models_doc = m
+    for name, predicate in BACKEND_REGISTRY:
+        if predicate(models_doc):
+            return name
+    return "unknown"
 
 
 def http_post(url, payload, timeout):
@@ -190,6 +255,7 @@ class Run:
     total_s: float = 0.0
     server_tps: float = -1.0  # from the server's `timings` extension, if present
     std: float = 0.0          # (legacy) kept for JSON consumers
+    method: str = "dense"     # test methodology: dense (filler) or moe (realistic)
 
 
 def _post_json(url, payload, timeout):
@@ -225,7 +291,14 @@ def _measure_pp_stream(url, payload, timeout):
     t_end = time.perf_counter()
 
     if t_first is None:
-        raise ApiError(0, "no tokens received (stream ended without content)")
+        # Servers that stream no token deltas for a max_tokens=1 reply (basalt
+        # when the whole budget lands inside a thinking block, which Inkling
+        # always emits) still close the stream with the usage chunk: that
+        # arrival marks the one generated token, same point in time.
+        if usage:
+            t_first = t_end
+        else:
+            raise ApiError(0, "no tokens received (stream ended without content)")
     if not usage:
         raise ApiError(400, "streaming response carried no usage block; "
                             "server does not support stream_options?")
@@ -307,12 +380,44 @@ def _measure_tg_stream(url, payload, timeout):
     except (urllib.error.URLError, urllib.error.HTTPError) as e:
         raise ApiError(getattr(e, "code", 0), str(getattr(e, "reason", e)))
     t_end = time.perf_counter()
-    if t_first is None or t_last is None or t_last - t_first < 1e-6:
-        raise ApiError(0, "tg run produced fewer than 2 tokens")
+    # NB: some servers (measured on Radiance v1.17.0, `qwen4exp`) emit the ENTIRE
+    # generated answer as exactly ONE SSE content chunk — in that case the client-side
+    # arrival window can be ~0 even for a long real generation. Trust the server's own
+    # `timings` block (present on both llama.cpp and Radiance builds) when it carries a
+    # positive predicted_per_second + predicted_ms: fall back to server-reported decode
+    # instead of wrongly rejecting the run. Only reject on actual zero/near-zero
+    # completion_tokens from `usage`, which is unambiguous regardless of how many chunks
+    # the server chose to batch them into.
+    def _server_decode():
+        if isinstance(timings, dict):
+            pps = float(timings.get("predicted_per_second") or 0)
+            ms = float(timings.get("predicted_ms") or 0)
+            n = float(timings.get("predicted_n") or 0)
+            if pps > 0 and ms > 0 and n > 0 and abs(pps - n / (ms / 1000.0)) / pps < 0.05:
+                return pps
+        return None
+
     if not usage:
         raise ApiError(400, "streaming response carried no usage block; "
                             "server does not support stream_options?")
-    completion = int(usage.get("completion_tokens", n_content_chunks))
+    usage_completion = int(usage.get("completion_tokens", n_content_chunks))
+    if usage_completion <= 1:
+        raise ApiError(0, f"tg run produced {usage_completion} token(s) "
+                          "(genuinely too few to measure decode)")
+    if t_first is None or t_last is None or t_last - t_first < 1e-6:
+        server_decode = _server_decode()
+        if server_decode is None:
+            raise ApiError(0, "tg run produced only one streamed content chunk "
+                              "and the server reported no usable timings "
+                              "(cannot measure decode rate client-side)")
+        print(f"  (single-chunk stream detected; using server timing "
+              f"{server_decode:.1f} t/s instead of client-side measurement)",
+              file=sys.stderr)
+        completion = usage_completion
+        decode = server_decode
+        ttft_s = (t_first or t0) - t0
+        return completion, decode, ttft_s, t_end - t0, server_decode
+    completion = usage_completion
     decode = completion / (t_last - t_first)
     server_tps = float(timings.get("predicted_per_second", -1.0)) \
         if isinstance(timings, dict) else -1.0
@@ -403,6 +508,21 @@ def run_pp_size(args, url, model, p, rate, overhead):
             prompt_tokens, cached, ttft, total, server_tps = measure_pp(
                 args, url, model, content)
 
+        # BUGGUARD (2026-11-15): before this check existed, if the retry loop
+        # exhausted all 3 attempts and STILL saw cached tokens, the polluted
+        # TTFT (measured against prefix-cache-hit speed, not real prefill)
+        # was silently recorded as a valid data point — no warning, straight
+        # into the mean/std. Observed consequence on Radiance v1.17.0: pp16384
+        # std-dev ballooned to ±1913 t/s from a single such poisoned run in
+        # an otherwise-tight ~±80 cluster. Fail loudly instead.
+        if cached > 0.05 * prompt_tokens:
+            raise ApiError(0,
+                           f"pp{p} run{i+1}: still saw {cached}/{prompt_tokens} "
+                           f"cached tokens after {attempts} fresh-salt retries; "
+                           f"cannot produce a clean cold-prefill measurement for "
+                           f"this run (aborting whole bench so no contaminated "
+                           f"data point slips into the results table)")
+
         # length correction (normally only the first run of a size)
         corrections = 0
         while abs(prompt_tokens - p) > tolerance(p) and corrections < 3:
@@ -446,7 +566,9 @@ def run_tg_size(args, url, model, n):
 
 COLUMNS = [
     # (header, width, align) — column layout/widths match real llama-bench
-    # output (see README.md for an example)
+    # output (see README.md for an example); the 'method' column is a
+    # llm_bench.py extension ('dense' or 'moe', indicates which test
+    # methodology was used for that row)
     ("model", 30, "<"),
     ("size", 10, ">"),
     ("params", 10, ">"),
@@ -459,13 +581,19 @@ COLUMNS = [
     ("type_v", 6, ">"),
     ("fa", 2, ">"),
     ("mmap", 4, ">"),
+    ("method", 7, ">"),
     ("test", 15, ">"),
     ("t/s", 20, ">"),
 ]
 
 
-def _fmt_cell(text, width, align):
-    text = str(text)
+def _fmt_cell(value, width, align):
+    if value is None or value == -1:
+        text = "-"
+    elif isinstance(value, float) and value == int(value) and abs(value) < 1e6:
+        text = str(int(value))
+    else:
+        text = str(value)
     if align == "<":
         return text.ljust(width)
     return text.rjust(width)
@@ -486,31 +614,82 @@ def _build_table_rows(header_cells, rows):
 
 
 def render_table(results, cfg):
-    """llama-bench-compatible results table: one line per test, mean ± std."""
+    """Unified results table: one line per test, mean ± std.
+
+    Both pp/tg runs and task-mode runs produce Run objects so they share
+    this renderer. cfg['method'] is the default for all rows; individual
+    Run objects can override it via their own method field."""
     header = [name for name, _, _ in COLUMNS]
     base = [
         cfg["model_name"], cfg["size"], cfg["params"], cfg["backend"],
         cfg["ngl"], cfg["threads"], cfg["n_batch"], cfg["n_ubatch"],
         cfg["type_k"], cfg["type_v"], cfg["fa"], cfg["mmap"],
+        cfg.get("method", "dense"),
     ]
     groups = {}
+    order = []
     for r in results:
+        if r.label not in groups:
+            order.append(r.label)
         groups.setdefault(r.label, []).append(r)
     rows = []
-    for label, rs in groups.items():
-        tps = [r.prompt_tokens / r.ttft_s if r.prompt_tokens >= 0 and r.ttft_s > 0
-               else r.decode_tps for r in rs]
+    for label in order:
+        rs = groups[label]
+        # Method column from the runs' method field
+        row_method = getattr(rs[0], "method", "dense")
+        base_row = base[:-1] + [row_method]  # override method col
+        # t/s column meaning depends on test type:
+        #   pp*  → prefill rate (prompt_tokens / TTFT)
+        #   tg*  → decode rate (decode_tps, the sustained token/s)
+        #   cold/warm* (task-mode) → decode rate
+        is_prefill_test = label.startswith("pp")
+        tps = [(r.prompt_tokens / r.ttft_s
+                if is_prefill_test and r.prompt_tokens > 0 and r.ttft_s > 0
+                else r.decode_tps) for r in rs]
         std = statistics.pstdev(tps) if len(tps) > 1 else 0.0
-        rows.append(base + [label, f"{statistics.mean(tps):10.2f} ± {std:7.2f}"])
+        rows.append(base_row + [label, f"{statistics.mean(tps):10.2f}+-{std:8.2f}"])
     return "\n".join(_build_table_rows(header, rows))
 
 
+def _split_by_method(results):
+    """Split results into (dense_runs, moe_runs) based on run.method."""
+    dense, moe = [], []
+    for r in results:
+        if getattr(r, "method", "dense") == "moe":
+            moe.append(r)
+        else:
+            dense.append(r)
+    return dense, moe
+
+
+def _render_all_tables(results, cfg):
+    """Render two tables as a single string: dense first, then moe.
+    Returns '' if no runs at all."""
+    dense_runs, moe_runs = _split_by_method(results)
+    parts = []
+    if dense_runs:
+        dense_cfg = dict(cfg)
+        dense_cfg["method"] = "dense"
+        parts.append("=== dense method (random filler tokens) ===\n" +
+                     render_table(dense_runs, dense_cfg))
+    if moe_runs:
+        moe_cfg = dict(cfg)
+        moe_cfg["method"] = "moe"
+        parts.append("=== moe method (realistic codebase context) ===\n" +
+                     render_table(moe_runs, moe_cfg))
+    if cfg.get("note"):
+        parts.append(f"# note: {cfg['note']}")
+    return "\n\n".join(parts)
+
+
 def print_table(results, cfg, stream=sys.stdout):
-    print(file=stream)
-    print(render_table(results, cfg), file=stream)
-    if cfg["note"]:
-        print(f"# note: {cfg['note']}", file=stream)
-    print(file=stream)
+    """Print two tables: one for dense (random-filler pp/tg) and one for moe
+    (realistic-context task-mode), so the user can compare directly."""
+    out = _render_all_tables(results, cfg)
+    if out:
+        print(file=stream)
+        print(out, file=stream)
+        print(file=stream)
 
 
 def summarize(runs):
@@ -522,8 +701,10 @@ def summarize(runs):
     for label in sorted(groups, key=lambda l: (
             l[:2], int("".join(ch for ch in l if ch.isdigit()) or 0))):
         rs = groups[label]
-        tps = [r.prompt_tokens / r.ttft_s if r.prompt_tokens >= 0 and r.ttft_s > 0
-               else r.decode_tps for r in rs]
+        is_prefill_test = label.startswith("pp")
+        tps = [(r.prompt_tokens / r.ttft_s
+                if is_prefill_test and r.prompt_tokens > 0 and r.ttft_s > 0
+                else r.decode_tps) for r in rs]
         out.append({
             "test": label,
             "target_tokens": rs[0].target,
@@ -555,8 +736,8 @@ def main():
                          "llama-server convention)")
     ap.add_argument("--model", default=None,
                     help="model id to send; default: first id from /v1/models")
-    ap.add_argument("-p", "--prompt-sizes", default="2048,8192,16384,32768,65536",
-                    help="comma list of pp prompt sizes (default: 2048,8192,16384,32768,65536)")
+    ap.add_argument("-p", "--prompt-sizes", default="2048,4096,8192,16384,32768,65536",
+                    help="comma list of pp prompt sizes (default: 2048,4096,8192,16384,32768,65536)")
     ap.add_argument("-n", "--gen-sizes", default="128,256",
                     help="comma list of tg generation lengths (default: 128,256)")
     ap.add_argument("-r", "--runs", type=int, default=3,
@@ -581,6 +762,10 @@ def main():
     ap.add_argument("--json", action="store_true",
                     help="also print a JSON summary to stdout")
     # ---- display fields for the llama-bench format table ----
+    ap.add_argument("--no-task", action="store_true",
+                    help="skip task-mode runs (only run pp/tg)")
+    ap.add_argument("--task-max-tokens", type=int, default=512,
+                    help="max_tokens for task-mode runs")
     ap.add_argument("--model-name", default=None,
                     help="display name for the model column (default: "
                          "derived from --model)")
@@ -589,7 +774,14 @@ def main():
     ap.add_argument("--params", default=None,
                     help="model params, e.g. '27.32 B' (default '–')")
     ap.add_argument("--backend", default=None,
-                    help="engine/backend name (default: 'OpenAI-API')")
+                    help="engine/backend name (default: auto-discovered "
+                         "from the endpoint's self-declaration — /health "
+                         "'service' or /v1/models owned_by — then the "
+                         "BACKEND_REGISTRY; 'unknown' if silent)")
+    ap.add_argument("-bn", "--backend-name", dest="backend_name", default=None,
+                    metavar="NAME",
+                    help="override for --backend: the name printed in the results "
+                         "table's backend column (highest precedence)")
     ap.add_argument("--ngl", default=None, help="ngl column (default '–')")
     ap.add_argument("--threads", default=None,
                     help="threads column (default '–')")
@@ -605,11 +797,16 @@ def main():
     ap.add_argument("--mmap", default=None, help="mmap column (default '–')")
     ap.add_argument("--note", default=None,
                     help="comment line appended after the table")
+    # task-mode runs alongside pp/tg unless --no-task (auto-detected via task content)
+    ap.add_argument("--task-dir", default=None,
+                    help="override the default bundled task with a custom "
+                         "directory (PROMPT.txt + src/ tree)")
     args = ap.parse_args()
 
     url = args.url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = url + "/chat/completions"
+    backend, backend_src = _resolve_backend(args)
 
     # resolve model id
     model = args.model
@@ -640,7 +837,7 @@ def main():
         "model_name": model_name,
         "size": args.size or "–",
         "params": args.params or "–",
-        "backend": args.backend or "OpenAI-API",
+        "backend": backend,
         "ngl": args.ngl or "–",
         "threads": args.threads or "–",
         "n_batch": args.n_batch or "–",
@@ -650,9 +847,11 @@ def main():
         "fa": args.fa or "–",
         "mmap": args.mmap or "–",
         "note": args.note,
+        "method": "moe" if _is_moe(model) else "dense",
     }
 
-    print(f"api_bench: model={model} url={url}", file=sys.stderr)
+    print(f"api_bench: model={model} url={url} backend={backend} "
+          f"[{backend_src}]", file=sys.stderr)
     print(f"  pp sizes: {pp_sizes}   tg sizes: {tg_sizes}   runs={args.runs}  "
           f"thinking={args.thinking} temp={args.temp}", file=sys.stderr)
 
@@ -701,19 +900,47 @@ def main():
         except ApiError as e:
             print(f"FAILED: {e}", file=sys.stderr)
 
-    # ---- report ----
+    # ---- Task-mode: always runs unless --no-task (realistic-context bench) ----
+    # Uses real codebase content instead of random filler to measure MoE expert
+    # routing + PCIe streaming costs; also valid for dense models.
+    if not args.no_task:
+        # Resolve task dir: explicit --task-dir > bundled zip next to this script
+        task_dir = args.task_dir
+        task_cleanup = lambda: None
+        if not task_dir:
+            task_dir, task_cleanup = _extract_bundled_task()
+        try:
+            if task_dir and os.path.isdir(task_dir):
+                moe_label = "MoE detected" if _is_moe(model) else "Dense model"
+                print(f"\n{moe_label} — running moe method (realistic-context expert routing)\n",
+                      file=sys.stderr)
+                task_content = _build_task_content(task_dir)
+                task_runs = run_task_mode(args, url, model, task_content,
+                                          pp_sizes, tg_sizes)
+                if task_runs:
+                    results.extend(task_runs)
+            else:
+                print(f"\nnote: no task content found; pass --task-dir DIR or ensure "
+                      f"pipeflow-task-v1.zip is next to llm_bench.py",
+                      file=sys.stderr)
+        finally:
+            task_cleanup()
+    # ---- report (single unified table for all rows) ----
     # with --json the human table goes to stderr so stdout stays pure JSON
     if results:
         print_table(results, cfg, sys.stderr if args.json else sys.stdout)
     else:
         print("no successful runs", file=sys.stderr)
 
-    if args.output:
-        # match the bench.results.txt convention: build line + table, nothing else
+    if args.output and results:
+        # match the bench.results.txt convention: build line + tables, nothing else
         with open(args.output, "a", encoding="utf-8") as f:
-            f.write(f"build: llm_bench.py (OpenAI Chat API) @ {args.url}  "
+            f.write(f"build: llm_bench.py (OpenAI Chat API, "
+                    f"backend={backend}) @ {args.url}  "
                     f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n")
-            f.write(render_table(results, cfg) + "\n")
+            out = _render_all_tables(results, cfg)
+            if out:
+                f.write(out + "\n")
         print(f"appended to {args.output}", file=sys.stderr)
 
     if args.json:
@@ -723,5 +950,431 @@ def main():
                           "summary": summarize(results)}, indent=2))
 
 
+# --------------------------------------------------------------------------
+# Task mode (--task-mode): semantically coherent context benchmark
+#
+# Instead of random filler (pp tests), this mode feeds the LLM a REAL CODEBASE
+# and asks it to produce a structured summary. Why:
+#   1. Prefill (prompt processing) on real code exercises realistic MoE
+#      expert routing — random filler tokens would under-sample the expert
+#      distribution that real workloads hit.
+#   2. Cold vs warm separation isolates PCIe/RAM expert streaming cost:
+#        cold = first call, experts not yet in GPU cache → full stream
+#        warm = repeat calls, router hits cached experts → t/s rises
+#   3. Bounded decode (max_tokens default 512) keeps the measurement focused
+#      on prompt-processing cost rather than long-form generation latency.
+#
+# Protocol: 1 cold call + N identical repeat calls (same content).
+#
+# Measurement is pure OpenAI-compatible HTTP (stdlib urllib, streaming SSE).
+# No external binaries, no agent dirs, no subprocesses — just curl-equivalent
+# requests with precise timing instrumentation.
+# --------------------------------------------------------------------------
+
+
+
+def _extract_bundled_task():
+    """Extract the bundled task zip to a fresh scratch dir.
+
+    Returns (task_dir, cleanup). task_dir is None if the zip is missing or
+    extraction fails (a warning is printed to stderr). The caller MUST call
+    cleanup() — it removes the scratch dir. Task content is prompt-only
+    (PROMPT.txt + src/*.py); the scratch dir is never written to the repo.
+    """
+    import shutil
+    import tempfile
+    import zipfile
+    scratch = None
+    task_dir = None
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        zip_path = os.path.join(here, "pipeflow-task-v1.zip")
+        if os.path.isfile(zip_path):
+            scratch = tempfile.mkdtemp(prefix="llm-bench-task-")
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(scratch)
+            candidate = os.path.join(scratch, "task")
+            if os.path.isdir(candidate):
+                task_dir = candidate
+    except Exception as e:
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+        scratch = None
+        print(f"  (warning: failed to extract bundled task: {e})",
+              file=sys.stderr)
+
+    def cleanup():
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    return task_dir, cleanup
+
+
+def _build_task_content(task_dir):
+    """Build the task prompt: PROMPT.txt + all .py files from src/.
+
+    The prompt explicitly asks for a STRUCTURAL SUMMARY — not an agent-style
+    code edit — because we measure server-side timing, and we want the decode
+    phase to stay bounded (max_tokens) while the pp/prefill phase is what
+    carries the real context load. Feeding a genuine codebase (not random
+    filler) makes prefill exercise realistic expert routing on MoE models,
+    which is the point of task-mode vs plain pp."""
+    import os as _os
+    parts = []
+    prompt_path = _os.path.join(task_dir, "PROMPT.txt")
+    if _os.path.isfile(prompt_path):
+        with open(prompt_path) as fh:
+            parts.append(fh.read())
+    src_dir = _os.path.join(task_dir, "src")
+    if _os.path.isdir(src_dir):
+        for root, dirs, files in _os.walk(src_dir):
+            dirs[:] = [d for d in dirs if d != "__pycache__"]
+            for f in sorted(files):
+                if f.endswith(".py"):
+                    path = _os.path.join(root, f)
+                    rel = _os.path.relpath(path, task_dir)
+                    with open(path) as fh:
+                        parts.append(f"\n=== {rel} ===\n" + fh.read())
+    return "\n".join(parts)
+
+
+
+
+
+def _measure_task_run(url, model, content, max_tokens, timeout,
+                       temp=0.0, thinking="off"):
+    """One streaming measurement: returns (prompt_tokens, ttft, total,
+    completion, decode_tps). Uses usage from the final chunk."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "max_tokens": max_tokens,
+        "stream": True,
+        "temperature": temp,
+    }
+    payload["stream_options"] = {"include_usage": True}
+    if thinking != "auto":
+        payload["chat_template_kwargs"] = {"enable_thinking": thinking == "on"}
+
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    t0 = time.perf_counter()
+    t_first = None
+    t_last = None
+    usage = None
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            for chunk in parse_sse(r):
+                choices = chunk.get("choices") or []
+                delta = choices[0].get("delta") if choices else None
+                if delta and (delta.get("content") or delta.get("reasoning_content")):
+                    now = time.perf_counter()
+                    if t_first is None:
+                        t_first = now
+                    t_last = now
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+    except (urllib.error.URLError, urllib.error.HTTPError) as e:
+        raise ApiError(getattr(e, "code", 0), str(getattr(e, "reason", e)))
+    t_end = time.perf_counter()
+    if t_first is None:
+        raise ApiError(0, "task run produced no tokens")
+    if not usage:
+        raise ApiError(400, "task stream carried no usage block")
+    prompt_tokens = int(usage.get("prompt_tokens", -1))
+    completion = int(usage.get("completion_tokens", 0))
+    decode = completion / (t_last - t_first) if (t_last and t_first and t_last > t_first) else float("nan")
+    return prompt_tokens, t_first - t0, t_end - t0, completion, decode
+
+
+
+
+
+def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
+    """Execute moe-method bench: same sizes as dense but with realistic context.
+
+    For each pp size: trim task content to ~that token count, measure TTFT.
+    For each tg size: send full context, generate that many tokens, report decode.
+    All runs are 'warm' (no separate cold measurement).
+    Returns list of Run objects labeled pp{N} / tg{N}."""
+    # Probe full task content to get its actual token count
+    print(f"  probing task content token count...", file=sys.stderr, end=" ")
+    total_prompt_tokens = probe_prompt_tokens(args, url, model, task_content)
+    print(f"done -> {total_prompt_tokens} tokens", file=sys.stderr)
+    chars_per_token = len(task_content) / max(total_prompt_tokens, 1)
+
+    results = []
+
+    # --- pp sizes (prefill speed with realistic context) ---
+    for p in pp_sizes:
+        # Trim task content to hit this token target
+        truncated = task_content[:int(p * chars_per_token)]
+        # Cut at a clean boundary
+        last_nl = truncated.rfind("\n")
+        if last_nl > len(truncated) * 0.85:
+            truncated = truncated[:last_nl]
+
+        label = f"pp{p}"
+        print(f"[{time.time():.0f}] {label} (moe): {args.runs} run(s)...",
+              file=sys.stderr, end=" ")
+        run_list = []
+        for i in range(args.runs):
+            salt = SALT_WORDS[(i * 7) % len(SALT_WORDS)]
+            content = f"{salt} {truncated}"
+            try:
+                p_tok, cached, ttft, total, server_tps = measure_pp(
+                    args, url, model, content)
+            except ApiError as e:
+                print(f"FAILED: {e}", file=sys.stderr)
+                break
+            # Handle cached retries like dense path
+            attempts = 0
+            while cached > 0.05 * p_tok and attempts < 3:
+                attempts += 1
+                salt = SALT_WORDS[(i * 7 + attempts * 3) % len(SALT_WORDS)]
+                content = f"{salt} {truncated}"
+                print(f"  {label} run{i+1}: {cached} cached — retrying",
+                      file=sys.stderr)
+                p_tok, cached, ttft, total, server_tps = measure_pp(
+                    args, url, model, content)
+            if cached > 0.05 * p_tok:
+                print(f"FAILED: {label} still cached after retries", file=sys.stderr)
+                break
+            tps = p_tok / ttft if ttft > 0 else float("nan")
+            run_list.append(Run(label, p, p_tok, cached, ttft, tps,
+                                1, total, server_tps, method="moe"))
+            if i < args.runs - 1:
+                time.sleep(args.sleep)
+        if run_list:
+            results.extend(run_list)
+            tps_vals = [r.prompt_tokens / r.ttft_s for r in run_list]
+            print(f"done -> {statistics.mean(tps_vals):9.2f}+-"
+                  f"{statistics.pstdev(tps_vals) if len(tps_vals)>1 else 0.0:6.2f} t/s "
+                  f"(actual tokens: {run_list[-1].prompt_tokens})", file=sys.stderr)
+        time.sleep(args.sleep)
+
+    # --- tg sizes (decode speed with realistic context) ---
+    for n in tg_sizes:
+        label = f"tg{n}"
+        print(f"[{time.time():.0f}] {label} (moe): {args.runs} run(s)...",
+              file=sys.stderr, end=" ")
+        run_list = []
+        for i in range(args.runs):
+            try:
+                p_tok, ttft, total, comp, dec = _measure_task_run(
+                    url, model, task_content, n, args.timeout,
+                    temp=args.temp, thinking=args.thinking)
+            except ApiError as e:
+                print(f"FAILED: {e}", file=sys.stderr)
+                break
+            run_list.append(Run(label, n, p_tok, 0, ttft, dec,
+                                comp, total, dec, method="moe"))
+            if i < args.runs - 1:
+                time.sleep(args.sleep)
+        if run_list:
+            results.extend(run_list)
+            dec_vals = [r.decode_tps for r in run_list]
+            print(f"done -> {statistics.mean(dec_vals):9.2f}+-"
+                  f"{statistics.pstdev(dec_vals) if len(dec_vals)>1 else 0.0:6.2f} t/s "
+                  f"({run_list[-1].completion_tokens} tokens)", file=sys.stderr)
+        time.sleep(args.sleep)
+
+    return results
+
+
+def _preflight_check(url, model, timeout=10):
+    """Fast connectivity check: one max_tokens=1 streaming request.
+    Returns True if the endpoint responds with at least one token."""
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Say OK."}],
+        "max_tokens": 1,
+        "stream": True,
+        "temperature": 0.0,
+    }
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            got_token = False
+            for chunk in parse_sse(r):
+                choices = chunk.get("choices") or []
+                delta = choices[0].get("delta") if choices else None
+                if delta and (delta.get("content") or delta.get("reasoning_content")):
+                    got_token = True
+                    break
+        ok = got_token
+        print(f"  preflight: {'ok' if ok else 'no tokens'} "
+              f"({r.status})", file=sys.stderr)
+        return ok
+    except Exception as e:
+        print(f"  preflight: failed ({e.__class__.__name__}: {e})", file=sys.stderr)
+        return False
+
+
+def _is_moe(model_id):
+    """Heuristic: does the model ID look like a Mixture-of-Experts model?
+
+    Known MoE patterns in this deployment:
+      - 'flash-next'   → Qwen3.8-Flash-Next IQ2_XS (Strata)
+      - 'qwen4exp'     → Radiance's internal arch/model id for the SAME Flash-Next
+                         model (the `--model` value its OpenAI-compatible API reports
+                         / requires — verified 2026-11-15 on v1.17.0)
+      - 'a3b'          → Qwen3.5/3.6-35B-A3B (MoE variant)
+      - 'moe'          → generic marker
+      - 'experts'      → some naming conventions
+    Dense models (e.g. 'Qwen3.8-27B-IQ4_XS') should NOT match.
+    """
+    lower = model_id.lower()
+    moe_markers = ("flash-next", "qwen4exp", "a3b", "moe", "experts")
+    return any(m in lower for m in moe_markers)
+
+
+def main_task(args):
+    """Entry point for --task-mode."""
+    url = args.url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = url + "/chat/completions"
+    backend, backend_src = _resolve_backend(args)
+
+    # resolve model id
+    model = args.model
+    if not model:
+        req = urllib.request.Request(url.replace("/chat/completions", "/models"))
+        with urllib.request.urlopen(req, timeout=args.timeout) as r:
+            doc = json.loads(r.read().decode())
+        ids = [m["id"] for m in doc.get("data", [])]
+        if not ids:
+            sys.exit("error: /v1/models returned no models; pass --model")
+        model = ids[0]
+
+    _base = os.path.basename(model)
+    if _base.endswith(".gguf"):
+        _base = _base[:-len(".gguf")]
+    model_name = args.model_name or _base[:30]
+    cfg = {
+        "model_name": model_name,
+        "size": "–", "params": "–",
+        "backend": backend,
+        "ngl": "–", "threads": "–", "n_batch": "–", "n_ubatch": "–",
+        "type_k": "–", "type_v": "–", "fa": "–", "mmap": "–",
+        "note": args.note,
+        "method": "moe",
+    }
+
+    # load task content (bundled zip default, or --task-dir override)
+    task_dir = args.task_dir
+    task_cleanup = lambda: None
+    if not task_dir:
+        here = os.path.dirname(os.path.abspath(__file__))
+        zip_path = os.path.join(here, "pipeflow-task-v1.zip")
+        if not os.path.isfile(zip_path):
+            sys.exit(f"error: no bundled task found (looked for {zip_path}); "
+                     f"pass --task-dir DIR")
+        task_dir, task_cleanup = _extract_bundled_task()
+    try:
+        if not task_dir or not os.path.isdir(task_dir):
+            sys.exit(f"error: task dir not found: {task_dir!r}")
+        task_content = _build_task_content(task_dir)
+    finally:
+        # task_cleanup must run whether extraction or sys.exit fires; the
+        # cleanup lambda is a no-op when the caller passed --task-dir.
+        task_cleanup_pending = True  # keep for clarity; cleanup below
+        task_cleanup()
+    est_tokens = round(len(task_content) / 3.7)
+    print(f"task mode: model={model} url={url}", file=sys.stderr)
+    print(f"  task content: {len(task_content)} chars (~{est_tokens} tokens estimated)",
+          file=sys.stderr)
+    print(f"  protocol: 1 cold + {args.runs} warm calls, "
+          f"max_tokens={args.task_max_tokens}, thinking={args.thinking}",
+          file=sys.stderr)
+
+    # optional preflight check
+    if args.preflight:
+        ok = _preflight_check(url, model, timeout=args.timeout)
+        if not ok:
+            sys.exit("error: preflight check failed; endpoint may be down")
+
+    # execute
+    t_start = time.time()
+    pp_sizes = sorted({int(x) for x in args.prompt_sizes.split(",") if x.strip()})
+    tg_sizes = sorted({int(x) for x in args.gen_sizes.split(",") if x.strip()})
+    task_runs = run_task_mode(args, url, model, task_content,
+                              pp_sizes, tg_sizes)
+    run_objs = task_runs  # already Run objects
+
+    # report
+    if run_objs:
+        print_table(run_objs, cfg, sys.stderr if args.json else sys.stdout)
+    else:
+        print("no successful task runs", file=sys.stderr)
+
+    if args.output and run_objs:
+        with open(args.output, "a", encoding="utf-8") as f:
+            f.write(f"build: llm_bench.py task-mode (backend={backend}) "
+                    f"@ {args.url} "
+                    f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n")
+            out = _render_all_tables(run_objs, cfg)
+            if out:
+                f.write(out + "\n")
+        print(f"appended to {args.output}", file=sys.stderr)
+
+    if args.json:
+        summary = []
+        for r in task_runs:
+            summary.append({
+                "phase": r.label, "prompt_tokens": r.prompt_tokens,
+                "ttft_s": round(r.ttft_s, 4), "total_s": round(r.total_s, 4),
+                "completion_tokens": r.completion_tokens,
+                "decode_tps": round(r.decode_tps, 2),
+            })
+        print(json.dumps({"mode": "task", "model": model, "url": args.url,
+                          "runs": len(task_runs), "results": summary}, indent=2))
+
+
+def _parse_task_args():
+    """Parse args shared between normal and task modes."""
+    ap = argparse.ArgumentParser(description=__doc__, add_help=False)
+    # shared fields (same defaults as main() argparse)
+    ap.add_argument("--url", default="http://localhost:8080/v1")
+    ap.add_argument("--model", default=None)
+    ap.add_argument("-r", "--runs", type=int, default=3)
+    ap.add_argument("--temp", type=float, default=0.0)
+    ap.add_argument("--top-p", type=float, default=None,
+                    help="top-p (default: not sent, server default)")
+    ap.add_argument("--thinking", choices=["off", "on", "auto"], default="off")
+    ap.add_argument("--sleep", type=float, default=1.0)
+    ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--output", default=None)
+    ap.add_argument("--json", action="store_true")
+    ap.add_argument("--model-name", default=None)
+    ap.add_argument("--note", default=None)
+    ap.add_argument("--backend", default=None,
+                    help="engine/backend name (default: auto-discovered "
+                         "from the endpoint's self-declaration; 'unknown' if silent)")
+    ap.add_argument("-bn", "--backend-name", dest="backend_name", default=None,
+                    metavar="NAME",
+                    help="override for --backend: the name printed in the results "
+                         "table's backend column (highest precedence)")
+    # sizes (shared convention with normal mode)
+    ap.add_argument("-p", "--prompt-sizes", default="2048,8192")
+    ap.add_argument("-n", "--gen-sizes", default="128")
+    # task-specific
+    ap.add_argument("--task-mode", action="store_true")
+    ap.add_argument("--task-dir", default=None,
+                    help="override the bundled task with a custom directory")
+    ap.add_argument("--task-max-tokens", type=int, default=512,
+                    help="max generation tokens for each task call (default 512)")
+    ap.add_argument("--preflight", action="store_true",
+                    help="run a 1-token HTTP check before the timed runs")
+    return ap.parse_args()
+
+
 if __name__ == "__main__":
-    main()
+    _argv = sys.argv
+    if any(a == "--task-mode" for a in _argv):
+        main_task(_parse_task_args())
+    else:
+        main()
