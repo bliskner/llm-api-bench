@@ -20,6 +20,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://localhost:9080/v1  (2026-10-28 14
 | qwen38fn 177B IQ2_XS (Strata)  |  68.03 GiB |   177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |         pp65536 |    1297.07 ±    0.99 |
 | qwen38fn 177B IQ2_XS (Strata)  |  68.03 GiB |   177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |           tg128 |      74.28 ±    3.25 |
 | qwen38fn 177B IQ2_XS (Strata)  |  68.03 GiB |   177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |           tg256 |      73.95 ±    2.53 |
+
 ## Qwen3.8-Flash-Next IQ3_KS (177B MoE): Avalon (llama.cpp fork) HIP engine, Radeon AI PRO R9700 (2026-11-05)
 # NOT a llama-bench run: rows come from the live Avalon llama-server :8081 OpenAI API
 # (llm_bench.py, client-side wire measurement; server `timings` cross-checked in the
@@ -44,6 +45,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://localhost:8081/v1  (2026-11-05 10
 | qwen38fn 177B IQ3_KS (Avalon)  |  88.60 GiB |   177.00 B | Avalon     |   – |      12 |    9536 |     9536 |   q8_0 |   q4_0 |  1 |    1 |         pp65536 |    2136.73 ±   38.70 |
 | qwen38fn 177B IQ3_KS (Avalon)  |  88.60 GiB |   177.00 B | Avalon     |   – |      12 |    9536 |     9536 |   q8_0 |   q4_0 |  1 |    1 |           tg128 |      75.82 ±   17.20 |
 | qwen38fn 177B IQ3_KS (Avalon)  |  88.60 GiB |   177.00 B | Avalon     |   – |      12 |    9536 |     9536 |   q8_0 |   q4_0 |  1 |    1 |           tg256 |      83.92 ±    5.13 |
+
 ## Qwen3.8-Flash-Next IQ2_XS (177B MoE): Strata v0.1.43 HIP engine, DUAL Radeon AI PRO R9700 (2026-11-06)
 # NOT a llama-bench run: rows come from the live Strata serve/server.py :8181 OpenAI API
 # (llm_bench.py, client-side wire measurement).
@@ -116,6 +118,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://127.0.0.1:8381/v1  (2026-11-07 09
 | qwen3.8-flash-next-iq2_xs      |          – |          – | Strata     |   – |       – |       – |        – |      – |      – |  – |    – |         pp65536 |    5449.41 ±    6.46 |
 | qwen3.8-flash-next-iq2_xs      |          – |          – | Strata     |   – |       – |       – |        – |      – |      – |  – |    – |           tg128 |      98.22 ±    0.61 |
 | qwen3.8-flash-next-iq2_xs      |          – |          – | Strata     |   – |       – |       – |        – |      – |      – |  – |    – |           tg256 |      96.65 ±    0.46 |
+
 ## Strata v0.2.11 UD-Q4_K_XL, RERUN on 60 GB RAM (was 14.6 GB), :8381 throwaway (2026-11-14)
 # Same recipe as the 2026-11-19 block below: native GGUF shards + repacked compat pack (/tmp/rad-q4pack,
 # tools/iq_pack.py --compat-bf16). The ONLY variable is system RAM: 14.6 GiB -> ~60 GiB usable (+15 GiB swap).
@@ -222,6 +225,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://127.0.0.1:9081/v1  (2026-11-25 06
 | Qwen3.8-27B-IQ4_XS             |          – |          – | basalt     |   – |       – |       – |        – |      – |      – |  – |    – |         pp65536 |   11086.05 ±   17.02 |
 | Qwen3.8-27B-IQ4_XS             |          – |          – | basalt     |   – |       – |       – |        – |      – |      – |  – |    – |           tg128 |     217.95 ±    2.08 |
 | Qwen3.8-27B-IQ4_XS             |          – |          – | basalt     |   – |       – |       – |        – |      – |      – |  – |    – |           tg256 |     195.88 ±    0.48 |
+
 ## 2026-12-07: Qwen4-35B-A3B (iq8r-df2, radiance 2.6.0, TP2) — production :8081
 # Official container StillDeadcode/qwen4-35b-a3b-iq8r-rtn (RTN int8, Hadamard-rotated)
 # with DFlash2 drafter merged in — 54.19 GiB, NOT a self-converted artifact.
