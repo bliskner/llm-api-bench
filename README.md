@@ -254,6 +254,16 @@ llm_bench.py --task-mode --url ... -p 2048 -n 128
 Both methods produce identically-labeled rows (`pp2048`, `pp8192`, `tg128`) in
 separate tables (one per method), making direct comparison trivial.
 
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+46 unit tests cover backend-name resolution (15), pp cache-poisoning guards
+(3), task mode (24) and single-chunk tg streams (4). No network or live
+endpoint needed; they run in milliseconds.
+
 ## Requirements
 
 - Python ≥ 3.8 (standard library only — `urllib`, `json`, `argparse`,
