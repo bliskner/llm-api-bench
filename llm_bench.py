@@ -3,7 +3,7 @@
 llm_bench.py — tool-agnostic LLM benchmark via the OpenAI-compatible Chat API.
 
 Reproduces the two llama-bench test families over any OpenAI-compatible
-endpoint (NInfer, llama.cpp llama-server, vLLM, ...):
+endpoint (Strata, Basalt, NInfer, llama.cpp llama-server, Radiance, vLLM, ...):
 
   pp<size>   prompt processing: cold prefill of exactly `size` tokens.
              t/s = prompt_tokens / time-to-first-token (TTFT).
