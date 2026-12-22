@@ -76,6 +76,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://127.0.0.1:8181/v1  (2026-11-06 14
 | qwen38fn 177B IQ2_XS (Strata 2-GPU) | 68.03 GiB | 177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |        pp65536 |    2733.42 ±    0.83 |
 | qwen38fn 177B IQ2_XS (Strata 2-GPU) | 68.03 GiB | 177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |           tg128 |      81.94 ±    0.04 |
 | qwen38fn 177B IQ2_XS (Strata 2-GPU) | 68.03 GiB | 177.00 B | Strata     |   – |       – |       – |        – |   int8 |   int8 |  1 |    1 |           tg256 |      77.09 ±    0.30 |
+
 # vLLM-Radiance (magiccodingman/vllm-radiance:latest), mi50 2× R9700 gfx1201
 # Cell A — Qwen3.8-27B-FP8 (official Qwen native FP8 e4m3, 28.77 GiB weights)
 #   engine: vllm serve ... -tp 2 (DUAL R9700 tensor-parallel), kv-cache fp8,
@@ -89,6 +90,7 @@ build: llm_bench.py (OpenAI Chat API) @ http://127.0.0.1:8181/v1  (2026-11-06 21
 | qwen3.8-27b-fp8 (Radiance TP2) |          – |          – | vLLM       |   – |       – |       – |        – |      – |      – |  – |    – |         pp32768 |    1669.19 ±    3.95 |
 | qwen3.8-27b-fp8 (Radiance TP2) |          – |          – | vLLM       |   – |       – |       – |        – |      – |      – |  – |    – |           tg128 |      34.65 ±    0.02 |
 | qwen3.8-27b-fp8 (Radiance TP2) |          – |          – | vLLM       |   – |       – |       – |        – |      – |      – |  – |    – |           tg256 |      33.93 ±    0.01 |
+
 # Cell B — Qwen3.6-35B-A3B-FP8 (official Qwen MoE fine-grained FP8, 34.92 GiB weights)
 #   enable-prefix-caching, --gpu-memory-utilization 0.90 --enforce-eager (default util OOM'd at
 #   cudagraph capture; eager also dodged a 25-min compile hang on this 14 GB-RAM host)
