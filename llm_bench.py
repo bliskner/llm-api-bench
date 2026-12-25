@@ -52,16 +52,18 @@ built-in filler text is not recoverable from the shipped binary; filler
 Usage:
   llm_bench.py --url http://localhost:8080/v1 \
       --model my-model \
-      -p 2048,8192,16384,32768,65536 -n 128,256 -r 3 \
-      --output bench.results.txt
+      -p 2048,8192,16384,32768,65536,131072 -n 128,256 -r 3 \
+      --output results.txt
 
 Output format matches the llama-bench results table (model/size/params/
-backend/ngl/threads/n_batch/n_ubatch/type_k/type_v/fa/mmap/test/t/s, with
-mean ± std in t/s) so runs can be appended to bench.results.txt next to
-real llama-bench output. Fields that are not part of the Chat API (size,
-params, n_batch, ...) show '–' unless provided via --model-name/--size/
---params/--backend (or -bn/--backend-name)/--ngl/--threads/--n-batch/--n-ubatch/--type-k/--type-v
-/--fa/--mmap. The backend name is auto-discovered from the endpoint's
+backend/gpu/ngpu/type_k/type_v/fa/mmap/test/t/s, with mean ± std
+in t/s) so runs can be appended to a results file next to real llama-bench
+output (the curated results document for this repo is BENCH_RESULTS.md).
+Native-only llama.cpp columns (ngl, threads, n_batch, n_ubatch) are dropped
+— an API endpoint cannot report them. Fields that are not part of the Chat
+API (size, params, ...) show '–' unless provided via --model-name/--size/
+--params/--backend (or -bn/--backend-name)/--type-k/--type-v/--fa/--mmap/
+--gpu/--ngpu. The backend name is auto-discovered from the endpoint's
 self-declaration (/health `service`, then /v1/models `owned_by`, then the
 BACKEND_REGISTRY — e.g. 'basalt', 'radiance', 'llama.cpp', 'vllm'); pass
 --backend or --backend-name to force a specific value.
@@ -565,31 +567,43 @@ def run_tg_size(args, url, model, n):
 # --------------------------------------------------------------------------
 
 COLUMNS = [
-    # (header, width, align) — column layout/widths match real llama-bench
-    # output (see README.md for an example); the 'method' column is a
-    # llm_bench.py extension ('dense' or 'moe', indicates which test
-    # methodology was used for that row)
+    # (header, width, align) — llama-bench-style layout (see README.md for
+    # an example), trimmed to fields an API endpoint can report; 'gpu'/'ngpu'
+    # are llm_bench.py extensions: gpu = GPU model, ngpu = GPU count (the
+    # tensor-parallel/pipeline width of the serving instance). Dense and moe
+    # runs render as separate tables (see _render_all_tables); when BOTH
+    # methods render together, a `method` column is inserted (md legend /
+    # radiance-2026-12-08 convention).
     ("model", 30, "<"),
     ("size", 10, ">"),
     ("params", 10, ">"),
     ("backend", 10, "<"),
-    ("ngl", 3, ">"),
-    ("threads", 7, ">"),
-    ("n_batch", 7, ">"),
-    ("n_ubatch", 8, ">"),
+    ("gpu", 10, "<"),
+    ("ngpu", 4, ">"),
     ("type_k", 6, ">"),
     ("type_v", 6, ">"),
     ("fa", 2, ">"),
     ("mmap", 4, ">"),
-    ("method", 7, ">"),
     ("test", 15, ">"),
     ("t/s", 20, ">"),
 ]
 
 
+def _columns_with_method():
+    """COLUMNS with the `method` column inserted between mmap and test —
+    the BENCH_RESULTS.md radiance-2026-12-08 convention (and the legend's
+    documented column) used when ONE render carries both methods."""
+    cols = []
+    for col in COLUMNS:
+        if col[0] == "test":
+            cols.append(("method", 7, ">"))
+        cols.append(col)
+    return cols
+
+
 def _fmt_cell(value, width, align):
     if value is None or value == -1:
-        text = "-"
+        text = "–"
     elif isinstance(value, float) and value == int(value) and abs(value) < 1e6:
         text = str(int(value))
     else:
@@ -599,45 +613,46 @@ def _fmt_cell(value, width, align):
     return text.rjust(width)
 
 
-def _build_table_rows(header_cells, rows):
+def _build_table_rows(header_cells, rows, columns=None):
     """Build the llama-bench style table: header, separator, rows."""
+    columns = columns or COLUMNS
+
     def row(cells):
         out = "|"
-        for (name, width, align), cell in zip(COLUMNS, cells):
+        for (name, width, align), cell in zip(columns, cells):
             out += " " + _fmt_cell(cell, width, align) + " |"
         return out
 
     sep = "|" + "|".join(
         " " + ("-" * (w - 1) + (":" if a == ">" else "-")) + " "
-        for (_, w, a) in COLUMNS) + "|"
+        for (_, w, a) in columns) + "|"
     return [row(header_cells), sep] + [row(r) for r in rows]
 
 
-def render_table(results, cfg):
-    """Unified results table: one line per test, mean ± std.
-
-    Both pp/tg runs and task-mode runs produce Run objects so they share
-    this renderer. cfg['method'] is the default for all rows; individual
-    Run objects can override it via their own method field."""
-    header = [name for name, _, _ in COLUMNS]
-    base = [
-        cfg["model_name"], cfg["size"], cfg["params"], cfg["backend"],
-        cfg["ngl"], cfg["threads"], cfg["n_batch"], cfg["n_ubatch"],
-        cfg["type_k"], cfg["type_v"], cfg["fa"], cfg["mmap"],
-        cfg.get("method", "dense"),
-    ]
+def render_table(results, cfg, with_method=False):
+    """One results table: header, separator, one line per test with
+    `mean ± std` in t/s — the format BENCH_RESULTS.md tables use, so tool
+    output pastes into the results doc as-is. Both pp/tg runs and task-mode
+    runs produce Run objects so they share this renderer; dense vs moe runs
+    are split into separate tables by _render_all_tables."""
     groups = {}
     order = []
     for r in results:
         if r.label not in groups:
             order.append(r.label)
         groups.setdefault(r.label, []).append(r)
+    columns = _columns_with_method() if with_method else COLUMNS
+    header = [name for name, _, _ in columns]
     rows = []
     for label in order:
         rs = groups[label]
-        # Method column from the runs' method field
-        row_method = getattr(rs[0], "method", "dense")
-        base_row = base[:-1] + [row_method]  # override method col
+        base_row = [
+            cfg["model_name"], cfg["size"], cfg["params"], cfg["backend"],
+            cfg["gpu"], cfg["ngpu"],
+            cfg["type_k"], cfg["type_v"], cfg["fa"], cfg["mmap"],
+        ]
+        if with_method:
+            base_row.append(getattr(rs[0], "method", "dense"))
         # t/s column meaning depends on test type:
         #   pp*  → prefill rate (prompt_tokens / TTFT)
         #   tg*  → decode rate (decode_tps, the sustained token/s)
@@ -647,8 +662,8 @@ def render_table(results, cfg):
                 if is_prefill_test and r.prompt_tokens > 0 and r.ttft_s > 0
                 else r.decode_tps) for r in rs]
         std = statistics.pstdev(tps) if len(tps) > 1 else 0.0
-        rows.append(base_row + [label, f"{statistics.mean(tps):10.2f}+-{std:8.2f}"])
-    return "\n".join(_build_table_rows(header, rows))
+        rows.append(base_row + [label, f"{statistics.mean(tps):.2f} ± {std:.2f}"])
+    return "\n".join(_build_table_rows(header, rows, columns))
 
 
 def _split_by_method(results):
@@ -663,22 +678,33 @@ def _split_by_method(results):
 
 
 def _render_all_tables(results, cfg):
-    """Render two tables as a single string: dense first, then moe.
+    """Render the results as one or two tables, in the BENCH_RESULTS.md
+    conventions:
+      - BOTH methods present → bold `**Dense method** ...:` /
+        `**MoE method** ...:` labels and a `method` column in each table
+        (the radiance-2026-12-08 block convention the legend documents);
+      - a single method → a bare 12-column table, no label (the convention
+        of every single-method block in the doc).
     Returns '' if no runs at all."""
     dense_runs, moe_runs = _split_by_method(results)
+    both = bool(dense_runs) and bool(moe_runs)
     parts = []
     if dense_runs:
-        dense_cfg = dict(cfg)
-        dense_cfg["method"] = "dense"
-        parts.append("=== dense method (random filler tokens) ===\n" +
-                     render_table(dense_runs, dense_cfg))
+        table = render_table(dense_runs, cfg, with_method=both)
+        if both:
+            parts.append("**Dense method** (random filler tokens):\n\n" +
+                         table)
+        else:
+            parts.append(table)
     if moe_runs:
-        moe_cfg = dict(cfg)
-        moe_cfg["method"] = "moe"
-        parts.append("=== moe method (realistic codebase context) ===\n" +
-                     render_table(moe_runs, moe_cfg))
+        table = render_table(moe_runs, cfg, with_method=both)
+        if both:
+            parts.append("**MoE method** (realistic codebase context):\n\n" +
+                         table)
+        else:
+            parts.append(table)
     if cfg.get("note"):
-        parts.append(f"# note: {cfg['note']}")
+        parts.append(f"> note: {cfg['note']}")
     return "\n\n".join(parts)
 
 
@@ -722,6 +748,13 @@ def summarize(runs):
     return out
 
 
+def _err_str(e):
+    """Exception -> display string. Socket timeouts often carry an empty
+    message, so fall back to the type name."""
+    s = str(e)
+    return s if s else type(e).__name__
+
+
 # --------------------------------------------------------------------------
 # Main
 # --------------------------------------------------------------------------
@@ -736,8 +769,12 @@ def main():
                          "llama-server convention)")
     ap.add_argument("--model", default=None,
                     help="model id to send; default: first id from /v1/models")
-    ap.add_argument("-p", "--prompt-sizes", default="2048,4096,8192,16384,32768,65536",
-                    help="comma list of pp prompt sizes (default: 2048,4096,8192,16384,32768,65536)")
+    ap.add_argument("-p", "--prompt-sizes",
+                    default="2048,8192,16384,32768,65536,131072",
+                    help="comma list of pp prompt sizes (default: "
+                         "2048,8192,16384,32768,65536,131072 — the top "
+                         "size covers long agentic workloads; servers with "
+                         "a smaller context fail-soft on it)")
     ap.add_argument("-n", "--gen-sizes", default="128,256",
                     help="comma list of tg generation lengths (default: 128,256)")
     ap.add_argument("-r", "--runs", type=int, default=3,
@@ -757,8 +794,8 @@ def main():
     ap.add_argument("--no-warmup", action="store_true",
                     help="skip the initial warmup request")
     ap.add_argument("--output", default=None,
-                    help="append a results table to this file "
-                         "(like bench.results.txt)")
+                    help="append a raw results table to this file "
+                         "(the curated document is BENCH_RESULTS.md)")
     ap.add_argument("--json", action="store_true",
                     help="also print a JSON summary to stdout")
     # ---- display fields for the llama-bench format table ----
@@ -782,19 +819,18 @@ def main():
                     metavar="NAME",
                     help="override for --backend: the name printed in the results "
                          "table's backend column (highest precedence)")
-    ap.add_argument("--ngl", default=None, help="ngl column (default '–')")
-    ap.add_argument("--threads", default=None,
-                    help="threads column (default '–')")
-    ap.add_argument("--n-batch", default=None,
-                    help="n_batch column (default '–')")
-    ap.add_argument("--n-ubatch", default=None,
-                    help="n_ubatch column (default '–')")
     ap.add_argument("--type-k", default=None, help="type_k column "
                     "(default '–')")
     ap.add_argument("--type-v", default=None, help="type_v column "
                     "(default '–')")
     ap.add_argument("--fa", default=None, help="fa column (default '–')")
     ap.add_argument("--mmap", default=None, help="mmap column (default '–')")
+    ap.add_argument("--gpu", default=None,
+                    help="gpu model column (default '–'; e.g. 'R9700', "
+                         "'RTX 5090')")
+    ap.add_argument("--ngpu", default=None,
+                    help="gpu count column (default '–') — the tensor-"
+                         "parallel / pipeline width of the serving instance")
     ap.add_argument("--note", default=None,
                     help="comment line appended after the table")
     # task-mode runs alongside pp/tg unless --no-task (auto-detected via task content)
@@ -838,16 +874,13 @@ def main():
         "size": args.size or "–",
         "params": args.params or "–",
         "backend": backend,
-        "ngl": args.ngl or "–",
-        "threads": args.threads or "–",
-        "n_batch": args.n_batch or "–",
-        "n_ubatch": args.n_ubatch or "–",
+        "gpu": args.gpu or "–",
+        "ngpu": args.ngpu or "–",
         "type_k": args.type_k or "–",
         "type_v": args.type_v or "–",
         "fa": args.fa or "–",
         "mmap": args.mmap or "–",
         "note": args.note,
-        "method": "moe" if _is_moe(model) else "dense",
     }
 
     print(f"api_bench: model={model} url={url} backend={backend} "
@@ -866,8 +899,9 @@ def main():
         print("warming up...", file=sys.stderr)
         try:
             measure_tg(args, url, model, 8)
-        except ApiError as e:
-            print(f"  warmup failed (continuing): {e}", file=sys.stderr)
+        except (ApiError, OSError) as e:
+            print(f"  warmup failed (continuing): {_err_str(e)}",
+                  file=sys.stderr)
         time.sleep(args.sleep)
 
     results = []
@@ -884,8 +918,8 @@ def main():
                   f"{statistics.pstdev(tps) if len(tps) > 1 else 0.0:.2f} t/s "
                   f"(actual tokens: {runs[-1].prompt_tokens}, "
                   f"cached: {runs[-1].cached_tokens})", file=sys.stderr)
-        except ApiError as e:
-            print(f"FAILED: {e}", file=sys.stderr)
+        except (ApiError, OSError) as e:
+            print(f"FAILED: {_err_str(e)}", file=sys.stderr)
 
     for n in tg_sizes:
         print(f"[{time.time()-t_start:7.1f}s] tg{n}: "
@@ -897,8 +931,8 @@ def main():
             print(f"done -> {statistics.mean(tps):9.2f} ± "
                   f"{statistics.pstdev(tps) if len(tps) > 1 else 0.0:.2f} t/s "
                   f"({runs[-1].completion_tokens} tokens)", file=sys.stderr)
-        except ApiError as e:
-            print(f"FAILED: {e}", file=sys.stderr)
+        except (ApiError, OSError) as e:
+            print(f"FAILED: {_err_str(e)}", file=sys.stderr)
 
     # ---- Task-mode: always runs unless --no-task (realistic-context bench) ----
     # Uses real codebase content instead of random filler to measure MoE expert
@@ -921,7 +955,7 @@ def main():
                     results.extend(task_runs)
             else:
                 print(f"\nnote: no task content found; pass --task-dir DIR or ensure "
-                      f"pipeflow-task-v1.zip is next to llm_bench.py",
+                      f"pipeflow-task-v2.zip is next to llm_bench.py",
                       file=sys.stderr)
         finally:
             task_cleanup()
@@ -933,11 +967,12 @@ def main():
         print("no successful runs", file=sys.stderr)
 
     if args.output and results:
-        # match the bench.results.txt convention: build line + tables, nothing else
+        # markdown-append convention: fenced build line + tables, nothing
+        # else — paste-ready for BENCH_RESULTS.md
         with open(args.output, "a", encoding="utf-8") as f:
-            f.write(f"build: llm_bench.py (OpenAI Chat API, "
+            f.write("```\nbuild: llm_bench.py (OpenAI Chat API, "
                     f"backend={backend}) @ {args.url}  "
-                    f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n")
+                    f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n```\n")
             out = _render_all_tables(results, cfg)
             if out:
                 f.write(out + "\n")
@@ -988,7 +1023,7 @@ def _extract_bundled_task():
     task_dir = None
     try:
         here = os.path.dirname(os.path.abspath(__file__))
-        zip_path = os.path.join(here, "pipeflow-task-v1.zip")
+        zip_path = os.path.join(here, "pipeflow-task-v2.zip")
         if os.path.isfile(zip_path):
             scratch = tempfile.mkdtemp(prefix="llm-bench-task-")
             with zipfile.ZipFile(zip_path) as zf:
@@ -1095,6 +1130,8 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
     """Execute moe-method bench: same sizes as dense but with realistic context.
 
     For each pp size: trim task content to ~that token count, measure TTFT.
+    pp sizes larger than the probed task content are skipped with a stderr
+    note — the content cannot honestly reach them.
     For each tg size: send full context, generate that many tokens, report decode.
     All runs are 'warm' (no separate cold measurement).
     Returns list of Run objects labeled pp{N} / tg{N}."""
@@ -1103,6 +1140,25 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
     total_prompt_tokens = probe_prompt_tokens(args, url, model, task_content)
     print(f"done -> {total_prompt_tokens} tokens", file=sys.stderr)
     chars_per_token = len(task_content) / max(total_prompt_tokens, 1)
+
+    # pp targets beyond the real task content are NOT reachable: truncation
+    # would silently send the full task content under a bigger label.
+    # Skip them loudly instead — BENCH_RESULTS.md footnotes such points as
+    # "beyond task-content limit" rather than showing fake rows.
+    # (The v2 bundle carries ~150k tok of task content — measured with a
+    # BERT-family tokenizer — so the default ladder up to pp131072 fits;
+    # this guard stays as the honest safety net for smaller bundles.)
+    # A failed probe (-1) means "unknown" -> no guard, run everything.
+    if total_prompt_tokens > 0:
+        for p in pp_sizes:
+            if p > total_prompt_tokens:
+                print(f"  pp{p} (moe): SKIPPED — task content is only "
+                      f"{total_prompt_tokens} tok, below the {p} target",
+                      file=sys.stderr)
+        pp_sizes = [p for p in pp_sizes if p <= total_prompt_tokens]
+        if not pp_sizes:
+            print("  note: no pp target fits the task content; tg sizes "
+                  "still run", file=sys.stderr)
 
     results = []
 
@@ -1125,8 +1181,8 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
             try:
                 p_tok, cached, ttft, total, server_tps = measure_pp(
                     args, url, model, content)
-            except ApiError as e:
-                print(f"FAILED: {e}", file=sys.stderr)
+            except (ApiError, OSError) as e:
+                print(f"FAILED: {_err_str(e)}", file=sys.stderr)
                 break
             # Handle cached retries like dense path
             attempts = 0
@@ -1149,8 +1205,8 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
         if run_list:
             results.extend(run_list)
             tps_vals = [r.prompt_tokens / r.ttft_s for r in run_list]
-            print(f"done -> {statistics.mean(tps_vals):9.2f}+-"
-                  f"{statistics.pstdev(tps_vals) if len(tps_vals)>1 else 0.0:6.2f} t/s "
+            print(f"done -> {statistics.mean(tps_vals):9.2f} ± "
+                  f"{statistics.pstdev(tps_vals) if len(tps_vals)>1 else 0.0:.2f} t/s "
                   f"(actual tokens: {run_list[-1].prompt_tokens})", file=sys.stderr)
         time.sleep(args.sleep)
 
@@ -1165,8 +1221,8 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
                 p_tok, ttft, total, comp, dec = _measure_task_run(
                     url, model, task_content, n, args.timeout,
                     temp=args.temp, thinking=args.thinking)
-            except ApiError as e:
-                print(f"FAILED: {e}", file=sys.stderr)
+            except (ApiError, OSError) as e:
+                print(f"FAILED: {_err_str(e)}", file=sys.stderr)
                 break
             run_list.append(Run(label, n, p_tok, 0, ttft, dec,
                                 comp, total, dec, method="moe"))
@@ -1175,8 +1231,8 @@ def run_task_mode(args, url, model, task_content, pp_sizes, tg_sizes):
         if run_list:
             results.extend(run_list)
             dec_vals = [r.decode_tps for r in run_list]
-            print(f"done -> {statistics.mean(dec_vals):9.2f}+-"
-                  f"{statistics.pstdev(dec_vals) if len(dec_vals)>1 else 0.0:6.2f} t/s "
+            print(f"done -> {statistics.mean(dec_vals):9.2f} ± "
+                  f"{statistics.pstdev(dec_vals) if len(dec_vals)>1 else 0.0:.2f} t/s "
                   f"({run_list[-1].completion_tokens} tokens)", file=sys.stderr)
         time.sleep(args.sleep)
 
@@ -1258,10 +1314,9 @@ def main_task(args):
         "model_name": model_name,
         "size": "–", "params": "–",
         "backend": backend,
-        "ngl": "–", "threads": "–", "n_batch": "–", "n_ubatch": "–",
+        "gpu": args.gpu or "–", "ngpu": args.ngpu or "–",
         "type_k": "–", "type_v": "–", "fa": "–", "mmap": "–",
         "note": args.note,
-        "method": "moe",
     }
 
     # load task content (bundled zip default, or --task-dir override)
@@ -1269,7 +1324,7 @@ def main_task(args):
     task_cleanup = lambda: None
     if not task_dir:
         here = os.path.dirname(os.path.abspath(__file__))
-        zip_path = os.path.join(here, "pipeflow-task-v1.zip")
+        zip_path = os.path.join(here, "pipeflow-task-v2.zip")
         if not os.path.isfile(zip_path):
             sys.exit(f"error: no bundled task found (looked for {zip_path}); "
                      f"pass --task-dir DIR")
@@ -1313,9 +1368,9 @@ def main_task(args):
 
     if args.output and run_objs:
         with open(args.output, "a", encoding="utf-8") as f:
-            f.write(f"build: llm_bench.py task-mode (backend={backend}) "
-                    f"@ {args.url} "
-                    f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n")
+            f.write("```\nbuild: llm_bench.py task-mode (backend="
+                    f"{backend}) @ {args.url} "
+                    f"({time.strftime('%Y-%m-%d %H:%M:%S')})\n```\n")
             out = _render_all_tables(run_objs, cfg)
             if out:
                 f.write(out + "\n")
@@ -1358,7 +1413,14 @@ def _parse_task_args():
                     metavar="NAME",
                     help="override for --backend: the name printed in the results "
                          "table's backend column (highest precedence)")
-    # sizes (shared convention with normal mode)
+    ap.add_argument("--gpu", default=None,
+                    help="gpu model column (default '–')")
+    ap.add_argument("--ngpu", default=None,
+                    help="gpu count column (default '–')")
+    # sizes: task mode keeps a small default ladder (every run sends real
+    # content, so bigger pp targets cost more); the v2 bundle carries ~130k
+    # tokens of task content (measured on basalt), so the full main-mode
+    # ladder is reachable here via an explicit -p when wanted
     ap.add_argument("-p", "--prompt-sizes", default="2048,8192")
     ap.add_argument("-n", "--gen-sizes", default="128")
     # task-specific

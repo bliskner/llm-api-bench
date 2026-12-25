@@ -122,10 +122,8 @@ class _Args:
     model_name = None
     size = None
     params = None
-    ngl = None
-    threads = None
-    n_batch = None
-    n_ubatch = None
+    gpu = None
+    ngpu = None
     type_k = None
     type_v = None
     fa = None

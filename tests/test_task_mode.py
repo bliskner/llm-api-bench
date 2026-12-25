@@ -14,6 +14,8 @@ Covers:
 No network I/O; no live endpoint required. Fast (< 5 s).
 """
 
+import argparse
+import contextlib
 import io
 import json
 import os
@@ -91,28 +93,40 @@ class TestTaskRun(unittest.TestCase):
 
 
 class TestUnifiedTaskTable(unittest.TestCase):
-    """Moe-method rows are rendered via the same render_table as dense rows."""
+    """Method labeling follows BENCH_RESULTS.md conventions: both methods
+    in one render -> bold labels + `method` column (radiance-2026-12-08
+    block); a single method -> bare 12-column table, no label."""
 
-    def test_moe_pp_rows_in_table(self):
-        runs = [
-            lb.Run(label="pp2048", target=2048, prompt_tokens=2044,
-                   cached_tokens=0, ttft_s=0.26, decode_tps=0.0,
-                   completion_tokens=1, total_s=0.3, method="moe"),
-            lb.Run(label="tg128", target=128, prompt_tokens=15988,
-                   cached_tokens=0, ttft_s=0.27, decode_tps=198.0,
-                   completion_tokens=128, total_s=0.9, method="moe"),
-        ]
-        cfg = {
-            "model_name": "TestModel", "size": "-", "params": "-",
-            "backend": "test", "ngl": "-", "threads": "-",
-            "n_batch": "-", "n_ubatch": "-", "type_k": "-", "type_v": "-",
-            "fa": "-", "mmap": "-", "note": None, "method": "moe",
-        }
-        table = lb.render_table(runs, cfg)
+    _CFG = {
+        "model_name": "TestModel", "size": "-", "params": "-",
+        "backend": "test", "gpu": "-", "ngpu": "-",
+        "type_k": "-", "type_v": "-",
+        "fa": "-", "mmap": "-", "note": None, "method": "moe",
+    }
+
+    def _run(self, label, method):
+        return lb.Run(label=label, target=2048, prompt_tokens=2044,
+                      cached_tokens=0, ttft_s=0.26, decode_tps=0.0,
+                      completion_tokens=1, total_s=0.3, method=method)
+
+    def test_both_methods_get_labels_and_method_column(self):
+        runs = [self._run("pp2048", "dense"), self._run("pp2048", "moe")]
+        table = lb._render_all_tables(runs, self._CFG)
+        self.assertIn("**Dense method** (random filler tokens):", table)
+        self.assertIn("**MoE method** (realistic codebase context):", table)
+        self.assertIn("TestModel", table)
+        # method column between mmap and test, 7 wide, right-aligned
+        self.assertIn("|   dense |", table)
+        self.assertIn("|     moe |", table)
+
+    def test_single_method_renders_bare_table(self):
+        runs = [self._run("pp2048", "moe"), self._run("tg128", "moe")]
+        table = lb._render_all_tables(runs, self._CFG)
         self.assertIn("pp2048", table)
         self.assertIn("tg128", table)
-        self.assertIn("TestModel", table)
-        self.assertIn("moe", table)
+        self.assertNotIn("**", table)
+        self.assertNotIn("### ", table)
+        self.assertNotIn("|     moe |", table)  # no method column
 
     def test_split_by_method(self):
         dense_run = lb.Run(label="pp512", target=512, prompt_tokens=512,
@@ -126,6 +140,69 @@ class TestUnifiedTaskTable(unittest.TestCase):
         self.assertEqual(len(moe), 1)
         self.assertEqual(dense[0].method, "dense")
         self.assertEqual(moe[0].method, "moe")
+
+
+class TestMoePpBeyondContentSkipped(unittest.TestCase):
+    """pp targets larger than the real task content must be skipped, not
+    silently truncated under a bigger label."""
+
+    def _args(self):
+        return argparse.Namespace(runs=1, sleep=0.0, timeout=5, temp=0.0,
+                                  thinking="off")
+
+    def test_pp_above_content_skipped(self):
+        err = io.StringIO()
+        with mock.patch.object(lb, "probe_prompt_tokens",
+                               return_value=100), \
+             mock.patch.object(lb, "measure_pp",
+                               return_value=(64, 0, 0.5, 0.6, -1.0)) as mpp, \
+             mock.patch.object(lb, "_measure_task_run",
+                               return_value=(100, 0.5, 2.0, 32, 16.0)):
+            with contextlib.redirect_stderr(err):
+                runs = lb.run_task_mode(self._args(), "http://h:9/v1", "m",
+                                        "x" * 400, [64, 2048], [32])
+        self.assertEqual([r.label for r in runs], ["pp64", "tg32"])
+        out = err.getvalue()
+        self.assertIn("SKIPPED", out)
+        self.assertIn("pp2048", out)
+        # measure_pp must never have been called for the unreachable size
+        self.assertEqual(mpp.call_count, 1)
+
+    def test_failed_probe_runs_everything(self):
+        with mock.patch.object(lb, "probe_prompt_tokens", return_value=-1), \
+             mock.patch.object(lb, "measure_pp",
+                               return_value=(64, 0, 0.5, 0.6, -1.0)), \
+             mock.patch.object(lb, "_measure_task_run",
+                               return_value=(1, 0.5, 2.0, 32, 16.0)), \
+             contextlib.redirect_stderr(io.StringIO()):
+            runs = lb.run_task_mode(self._args(), "http://h:9/v1", "m",
+                                    "x" * 400, [64, 2048], [])
+        self.assertEqual([r.label for r in runs], ["pp64", "pp2048"])
+
+
+class TestBundledTaskZip(unittest.TestCase):
+    """The bundled task zip must be v2 and large enough for the default
+    pp ladder: pp131072 needs >= 131072 tokens; at the measured ~3.4 B/tok
+    (BERT-family tokenizer over v2 content) that is ~446 KB, so 480 KB
+    keeps a comfortable margin. The probe-based skip guard remains the
+    honest safety net for tokenizers less efficient per byte."""
+
+    def test_v2_zip_present_and_v1_unreferenced(self):
+        self.assertTrue(os.path.isfile(
+            os.path.join(TOOL_DIR, "pipeflow-task-v2.zip")))
+        with open(os.path.join(TOOL_DIR, "llm_bench.py")) as f:
+            src = f.read()
+        self.assertIn("pipeflow-task-v2.zip", src)
+        self.assertNotIn("pipeflow-task-v1.zip", src)
+
+    def test_extract_and_content_size(self):
+        task_dir, cleanup = lb._extract_bundled_task()
+        try:
+            content = lb._build_task_content(task_dir)
+        finally:
+            cleanup()
+        self.assertGreater(len(content), 1000)  # PROMPT.txt included
+        self.assertGreaterEqual(len(content), 480_000)
 
 
 class TestPreflightCheck(unittest.TestCase):
@@ -268,6 +345,7 @@ class TestTaskDirOverride(unittest.TestCase):
                     task_dir="/nonexistent/custom-task",
                     task_max_tokens=16, preflight=False,
                     output=None, json_=False,
+                    gpu=None, ngpu=None,
                     model_name="t", note=None))
             self.assertIn("task dir not found", str(ctx.exception))
         except Exception:
