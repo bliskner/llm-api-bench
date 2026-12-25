@@ -99,10 +99,10 @@ python3 llm_bench.py --url http://host:port/v1 [-p sizes] [-n sizes] [-r runs] \
 - Each block: fenced build line (tool + endpoint + timestamp), the table(s)
   exactly as `--output` renders them, then `>` notes (methodology, VRAM or
   context limits, superseded numbers).
-- A `## How to read a block` legend and a llama-bench *native* reference
-  section live at the top/bottom respectively — keep them intact.
-- `llama-bench` native runs are cross-references, not llm_bench.py output;
-  label them as such.
+- A `## How to read a block` legend at the top — keep it intact. (2026-12-25:
+  the llama-bench *native* reference section was removed by operator order;
+  existing blocks were slimmed to heading + build fence + table(s) +
+  footnotes, no prose above the tables.)
 
 ## Repo layout
 

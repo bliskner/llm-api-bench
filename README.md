@@ -49,10 +49,9 @@ table. `--model` is optional (the first id from `/v1/models` is used);
 More real blocks — Qwen3.8-27B on NInfer (RTX 5090), a 177B MoE on AMD Strata
 (1 & 2 GPU), vLLM/Radiance TP2, Avalon, basalt, and others — live in
 **[BENCH_RESULTS.md](BENCH_RESULTS.md)**: one section per engine/hardware
-combination with the measurement notes for each run, an explicit pp131072
+combination, an explicit pp131072
 (128k) coverage row per block (measured value, or the stated reason it was
-not testable — context-window limit, cache cap, OOM), and a llama-bench
-native reference ladder up to 500k tokens. The tool renders `dense` (random
+not testable — context-window limit, cache cap, OOM). The tool renders `dense` (random
 filler) and `moe` (realistic codebase context) runs as separate tables —
 the moe method runs by default so MoE routing is exercised the way a coding
 session would (the bundled task zip carries ~150k tokens of realistic
